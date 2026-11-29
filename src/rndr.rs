@@ -1,0 +1,600 @@
+use std::mem::ManuallyDrop;
+
+use vulkanalia::Entry;
+use vulkanalia::prelude::v1_3::*;
+use vulkanalia::vk::{
+    ExtDebugUtilsExtensionInstanceCommands, KhrSurfaceExtensionInstanceCommands, KhrSwapchainExtensionDeviceCommands,
+};
+
+use crate::consts::{FRAMES_IN_FLIGHT, MAX_THREADS};
+use crate::vk_debug::vk_enable_debug;
+use crate::vk_init_core::{
+    vk_create_entry, vk_create_instance, vk_create_logical_device, vk_create_surface, vk_pick_physical_device,
+};
+use crate::vk_init_rndr::{
+    vk_create_camera_descriptor_set_layout, vk_create_color_resources, vk_create_command_buffers,
+    vk_create_command_pool, vk_create_depth_resources, vk_create_descriptor_pool, vk_create_graphics_pipeline,
+    vk_create_mesh_descriptor_set_layout, vk_create_secondary_command_pools_and_buffers, vk_create_swap_chain,
+    vk_create_swap_chain_image_views, vk_find_depth_format, vk_query_swapchain_support,
+};
+use crate::vk_models::{VkQueueFamilyIndices, VkSwapchainSupportDetails};
+use crate::vk_utils::{vk_create_sync_objects, vk_prepare_image_layouts, vk_transition_image_layout};
+use crate::window::Window;
+
+pub struct Rndr {
+    _entry: Entry,
+    pub instance: Instance,
+    pub device: Device,
+    pub allocator: ManuallyDrop<vulkanalia_vma::Allocator>,
+
+    pub surface: vk::SurfaceKHR,
+
+    #[cfg(debug_assertions)]
+    pub debug_call_back: vk::DebugUtilsMessengerEXT,
+
+    pub physical_device: vk::PhysicalDevice,
+    pub queue_family_indices: VkQueueFamilyIndices,
+    pub queue_family_index: u32,
+    pub queue: vk::Queue,
+    pub compute_queue: vk::Queue,
+
+    pub msaa_samples: vk::SampleCountFlags,
+    pub max_sampler_anisotropy: f32,
+
+    pub swapchain_support_details: VkSwapchainSupportDetails,
+    pub swapchain_surface_format: vk::SurfaceFormatKHR,
+    pub swapchain_surface_extent: vk::Extent2D,
+    pub swapchain_image_count: u32,
+    pub swapchain: vk::SwapchainKHR,
+
+    pub swapchain_images: Vec<vk::Image>,
+    pub swapchain_image_views: Vec<vk::ImageView>,
+
+    pub color_format: vk::Format,
+    pub color_image: vk::Image,
+    pub color_image_view: vk::ImageView,
+    pub color_image_allocation: vulkanalia_vma::Allocation,
+
+    pub depth_format: vk::Format,
+    pub depth_image: vk::Image,
+    pub depth_image_view: vk::ImageView,
+    pub depth_image_allocation: vulkanalia_vma::Allocation,
+
+    pub primary_command_pool: vk::CommandPool,
+    pub primary_command_buffers: [vk::CommandBuffer; FRAMES_IN_FLIGHT],
+
+    pub secondary_command_pools: [vk::CommandPool; MAX_THREADS],
+    pub secondary_command_buffers: [[vk::CommandBuffer; MAX_THREADS]; FRAMES_IN_FLIGHT],
+    pub secondary_command_buffer_count: usize,
+
+    pub present_complete_semaphores: [vk::Semaphore; FRAMES_IN_FLIGHT],
+    pub render_finished_semaphores: Vec<vk::Semaphore>,
+
+    pub timeline_semaphore: vk::Semaphore,
+
+    pub camera_descriptor_set_layout: vk::DescriptorSetLayout,
+    pub mesh_descriptor_set_layout: vk::DescriptorSetLayout,
+    pub descriptor_pool: vk::DescriptorPool,
+
+    pub pipeline_layout: vk::PipelineLayout,
+    pub graphic_pipeline: vk::Pipeline,
+
+    pub shader_module: vk::ShaderModule,
+
+    pub viewports: [vk::Viewport; 1],
+    pub scissors: [vk::Rect2D; 1],
+
+    pub frame_index: usize,
+    pub frame_number: u64,
+}
+
+impl Rndr {
+    pub fn new(window: &Window, num_threads: usize) -> Self {
+        let entry = vk_create_entry();
+        let instance = vk_create_instance(&entry);
+
+        #[cfg(debug_assertions)]
+        let debug_call_back = vk_enable_debug(&instance);
+
+        let surface = vk_create_surface(&instance, &window.raw());
+
+        let (physical_device, queue_family_indices, queue_family_index, msaa_samples, max_sampler_anisotropy) =
+            vk_pick_physical_device(&instance, &surface);
+
+        let (device, queue, compute_queue) =
+            vk_create_logical_device(&instance, &physical_device, &queue_family_indices);
+
+        let allocator = unsafe {
+            vulkanalia_vma::Allocator::new(&vulkanalia_vma::AllocatorOptions::new(
+                &instance,
+                &device,
+                physical_device,
+            ))
+        }
+        .expect("Failed to create allocator");
+
+        let depth_format = vk_find_depth_format(&instance, &physical_device);
+
+        let window_width = window.width;
+        let window_height = window.height;
+
+        let (swapchain_support_details, swapchain_surface_format, swapchain_surface_extent, swapchain_image_count) =
+            vk_query_swapchain_support(&physical_device, &surface, &instance, window_width, window_height);
+
+        let color_format = swapchain_surface_format.format;
+
+        let (swapchain, swapchain_images) = vk_create_swap_chain(
+            &device,
+            &surface,
+            &swapchain_support_details,
+            &swapchain_surface_format,
+            &swapchain_surface_extent,
+            swapchain_image_count,
+            vk::SwapchainKHR::null(),
+        );
+
+        let swapchain_image_views =
+            vk_create_swap_chain_image_views(&device, swapchain_surface_format, &swapchain_images);
+
+        let (color_image, color_image_allocation, color_image_view) = vk_create_color_resources(
+            &device,
+            &allocator,
+            &swapchain_surface_extent,
+            &color_format,
+            msaa_samples,
+        );
+
+        let (depth_image, depth_image_allocation, depth_image_view) = vk_create_depth_resources(
+            &device,
+            &allocator,
+            &swapchain_surface_extent,
+            &depth_format,
+            msaa_samples,
+        );
+
+        let camera_descriptor_set_layout = vk_create_camera_descriptor_set_layout(&device);
+        let mesh_descriptor_set_layout = vk_create_mesh_descriptor_set_layout(&device);
+        let descriptor_pool = vk_create_descriptor_pool(&device);
+
+        let (graphic_pipeline, pipeline_layout, shader_module, viewports, scissors) = vk_create_graphics_pipeline(
+            &device,
+            &swapchain_surface_extent,
+            &msaa_samples,
+            swapchain_surface_format.format,
+            depth_format,
+            &[camera_descriptor_set_layout, mesh_descriptor_set_layout],
+        );
+
+        let primary_command_pool = vk_create_command_pool(&device, queue_family_index);
+        let primary_command_buffers = vk_create_command_buffers(&device, &primary_command_pool);
+
+        let (secondary_command_pools, secondary_command_buffers) =
+            vk_create_secondary_command_pools_and_buffers(&device, queue_family_index, num_threads);
+
+        vk_prepare_image_layouts(&device, &queue, &primary_command_pool, &color_image, &depth_image);
+
+        let (present_complete_semaphores, render_finished_semaphores, timeline_semaphore) =
+            vk_create_sync_objects(&device, &swapchain_images);
+
+        Self {
+            _entry: entry,
+            instance,
+            device,
+            allocator: ManuallyDrop::new(allocator),
+
+            surface,
+
+            #[cfg(debug_assertions)]
+            debug_call_back,
+
+            physical_device,
+            queue_family_indices,
+            queue_family_index,
+            queue,
+            compute_queue,
+
+            msaa_samples,
+            max_sampler_anisotropy,
+
+            swapchain_support_details,
+            swapchain_surface_format,
+            swapchain_surface_extent,
+            swapchain_image_count,
+            swapchain,
+
+            swapchain_images,
+            swapchain_image_views,
+
+            color_format,
+            color_image,
+            color_image_view,
+            color_image_allocation,
+
+            depth_format,
+            depth_image,
+            depth_image_view,
+            depth_image_allocation,
+
+            primary_command_pool,
+            primary_command_buffers,
+
+            secondary_command_pools,
+            secondary_command_buffers,
+            secondary_command_buffer_count: num_threads,
+
+            present_complete_semaphores,
+            render_finished_semaphores,
+            timeline_semaphore,
+
+            camera_descriptor_set_layout,
+            mesh_descriptor_set_layout,
+            descriptor_pool,
+
+            pipeline_layout,
+            graphic_pipeline,
+
+            shader_module,
+
+            viewports,
+            scissors,
+
+            frame_index: 0,
+            frame_number: 0,
+        }
+    }
+
+    pub fn wait_for_frame(&self) {
+        let wait_value = self.frame_number.saturating_sub(FRAMES_IN_FLIGHT as u64 - 1);
+        let wait_semaphores = [self.timeline_semaphore];
+        let wait_values = [wait_value];
+        let timeline_wait_info = vk::SemaphoreWaitInfo::builder()
+            .semaphores(&wait_semaphores)
+            .values(&wait_values);
+        unsafe { self.device.wait_semaphores(&timeline_wait_info, u64::MAX) }.expect("Wait timeline failed");
+    }
+
+    pub fn draw_frame(&mut self, window: &Window) {
+        if window.is_zero_size() {
+            return;
+        }
+
+        let frame_index = self.frame_index;
+
+        let window_width = window.width;
+        let window_height = window.height;
+
+        let mut needs_recreate = window_width != self.swapchain_surface_extent.width
+            || window_height != self.swapchain_surface_extent.height;
+
+        // Note: in_flight_fences, present_complete_semaphore, and command_buffers are indexed by frame_index,
+        //       while render_finished_semaphores is indexed by image_index
+        let present_complete_semaphore = self.present_complete_semaphores[frame_index];
+
+        let acquire_result = unsafe {
+            self.device
+                .acquire_next_image_khr(self.swapchain, u64::MAX, present_complete_semaphore, vk::Fence::null())
+        };
+
+        let (image_index, acquire_suboptimal) = match acquire_result {
+            Ok((_, vk::SuccessCode::NOT_READY | vk::SuccessCode::TIMEOUT)) => return,
+            Ok((index, success_code)) => (index, success_code == vk::SuccessCode::SUBOPTIMAL_KHR),
+            Err(vk::ErrorCode::OUT_OF_DATE_KHR) => {
+                self.recreate_swapchain(window);
+                return;
+            }
+            Err(e) => panic!("Acquire next swapchain image failed: {}", e),
+        };
+
+        needs_recreate |= acquire_suboptimal;
+
+        let command_buffer = self.primary_command_buffers[frame_index];
+
+        self.record_command_buffer(command_buffer, image_index);
+
+        // Submit
+        let signal_value = self.frame_number + 1;
+
+        let wait_semaphore_infos = [
+            vk::SemaphoreSubmitInfo::builder()
+                .semaphore(present_complete_semaphore)
+                .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT),
+            vk::SemaphoreSubmitInfo::builder()
+                .semaphore(self.timeline_semaphore)
+                .value(self.frame_number)
+                .stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE),
+        ];
+        let command_buffer_infos = [vk::CommandBufferSubmitInfo::builder().command_buffer(command_buffer)];
+        let signal_semaphore_infos = [
+            vk::SemaphoreSubmitInfo::builder()
+                .semaphore(self.render_finished_semaphores[image_index as usize])
+                .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT),
+            vk::SemaphoreSubmitInfo::builder()
+                .semaphore(self.timeline_semaphore)
+                .value(signal_value)
+                .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT),
+        ];
+        let submit_info = vk::SubmitInfo2::builder()
+            .wait_semaphore_infos(&wait_semaphore_infos)
+            .command_buffer_infos(&command_buffer_infos)
+            .signal_semaphore_infos(&signal_semaphore_infos);
+
+        unsafe { self.device.queue_submit2(self.queue, &[submit_info], vk::Fence::null()) }
+            .expect("Queue submit failed");
+
+        // Present
+        let wait_semaphores = [self.render_finished_semaphores[image_index as usize]];
+        let swapchains = [self.swapchain];
+        let image_indices = [image_index];
+        let present_info = vk::PresentInfoKHR::builder()
+            .wait_semaphores(&wait_semaphores)
+            .swapchains(&swapchains)
+            .image_indices(&image_indices);
+
+        let present_result = unsafe { self.device.queue_present_khr(self.queue, &present_info) };
+
+        match present_result {
+            Ok(success_code) => needs_recreate |= success_code != vk::SuccessCode::SUCCESS,
+            Err(vk::ErrorCode::OUT_OF_DATE_KHR) => needs_recreate = true,
+            Err(e) => panic!("Queue present failed: {}", e),
+        }
+
+        if needs_recreate {
+            self.recreate_swapchain(window);
+        }
+
+        self.frame_number += 1;
+        self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
+    }
+
+    fn record_command_buffer(&self, command_buffer: vk::CommandBuffer, image_index: u32) {
+        unsafe {
+            self.device
+                .reset_command_buffer(command_buffer, vk::CommandBufferResetFlags::RELEASE_RESOURCES)
+                .expect("Reset command buffer failed");
+
+            let begin_info = vk::CommandBufferBeginInfo::builder().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.device
+                .begin_command_buffer(command_buffer, &begin_info)
+                .expect("Begin command buffer failed");
+        }
+
+        let swapchain_image = self.swapchain_images[image_index as usize];
+        let swapchain_image_view = self.swapchain_image_views[image_index as usize];
+
+        vk_transition_image_layout(
+            &self.device,
+            &command_buffer,
+            &swapchain_image,
+            &vk::ImageLayout::UNDEFINED,
+            &vk::ImageLayout::GENERAL,
+            &vk::AccessFlags2::empty(),
+            &vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            &vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            &vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            &vk::ImageAspectFlags::COLOR,
+            1,
+        );
+
+        let color_clear_value = vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: [0.0, 0.0, 0.0, 1.0],
+            },
+        };
+        let depth_clear_value = vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 },
+        };
+
+        let color_attachment_infos = [vk::RenderingAttachmentInfo::builder()
+            .image_view(self.color_image_view)
+            .image_layout(vk::ImageLayout::GENERAL)
+            .resolve_mode(vk::ResolveModeFlags::AVERAGE)
+            .resolve_image_view(swapchain_image_view)
+            .resolve_image_layout(vk::ImageLayout::GENERAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .clear_value(color_clear_value)];
+
+        let depth_attachment_info = vk::RenderingAttachmentInfo::builder()
+            .image_view(self.depth_image_view)
+            .image_layout(vk::ImageLayout::GENERAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .clear_value(depth_clear_value);
+
+        let rendering_info = vk::RenderingInfo::builder()
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: self.swapchain_surface_extent,
+            })
+            .flags(vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS)
+            .layer_count(1)
+            .color_attachments(&color_attachment_infos)
+            .depth_attachment(&depth_attachment_info);
+
+        let frame = self.frame_index;
+        let secondary_command_buffers = &self.secondary_command_buffers[frame][..self.secondary_command_buffer_count];
+
+        unsafe {
+            self.device.cmd_begin_rendering(command_buffer, &rendering_info);
+
+            self.device
+                .cmd_execute_commands(command_buffer, secondary_command_buffers);
+
+            self.device.cmd_end_rendering(command_buffer);
+        }
+
+        vk_transition_image_layout(
+            &self.device,
+            &command_buffer,
+            &swapchain_image,
+            &vk::ImageLayout::GENERAL,
+            &vk::ImageLayout::PRESENT_SRC_KHR,
+            &vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            &vk::AccessFlags2::empty(),
+            &vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            &vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            &vk::ImageAspectFlags::COLOR,
+            1,
+        );
+
+        unsafe { self.device.end_command_buffer(command_buffer) }.expect("End command buffer failed");
+    }
+
+    pub fn apply_window_size(&mut self, window: &Window) {
+        let window_width = window.width;
+        let window_height = window.height;
+
+        let (swapchain_support_details, swapchain_surface_format, swapchain_surface_extent, swapchain_image_count) =
+            vk_query_swapchain_support(
+                &self.physical_device,
+                &self.surface,
+                &self.instance,
+                window_width,
+                window_height,
+            );
+
+        self.swapchain_support_details = swapchain_support_details;
+        self.swapchain_surface_format = swapchain_surface_format;
+        self.swapchain_surface_extent = swapchain_surface_extent;
+        self.swapchain_image_count = swapchain_image_count;
+        self.color_format = swapchain_surface_format.format;
+
+        self.viewports[0].width = swapchain_surface_extent.width as f32;
+        self.viewports[0].height = swapchain_surface_extent.height as f32;
+        self.scissors[0].extent = swapchain_surface_extent;
+    }
+
+    pub fn recreate_swapchain(&mut self, window: &Window) {
+        let _ = unsafe { self.device.device_wait_idle() };
+
+        self.apply_window_size(window);
+        let old_swapchain = self.swapchain;
+
+        self.clean_up_swap_chain();
+
+        let (swapchain, swapchain_images) = vk_create_swap_chain(
+            &self.device,
+            &self.surface,
+            &self.swapchain_support_details,
+            &self.swapchain_surface_format,
+            &self.swapchain_surface_extent,
+            self.swapchain_image_count,
+            old_swapchain,
+        );
+
+        unsafe {
+            self.device.destroy_swapchain_khr(old_swapchain, None);
+        }
+
+        self.swapchain = swapchain;
+        self.swapchain_images = swapchain_images;
+
+        self.swapchain_image_views =
+            vk_create_swap_chain_image_views(&self.device, self.swapchain_surface_format, &self.swapchain_images);
+
+        if self.render_finished_semaphores.len() != self.swapchain_images.len() {
+            unsafe {
+                for &s in &self.render_finished_semaphores {
+                    self.device.destroy_semaphore(s, None);
+                }
+            }
+            let info = vk::SemaphoreCreateInfo::builder();
+            self.render_finished_semaphores = (0..self.swapchain_images.len())
+                .map(|_| unsafe { self.device.create_semaphore(&info, None) }.expect("Create semaphore failed"))
+                .collect();
+        }
+
+        let (color_image, color_image_allocation, color_image_view) = vk_create_color_resources(
+            &self.device,
+            &self.allocator,
+            &self.swapchain_surface_extent,
+            &self.color_format,
+            self.msaa_samples,
+        );
+        self.color_image = color_image;
+        self.color_image_allocation = color_image_allocation;
+        self.color_image_view = color_image_view;
+
+        let (depth_image, depth_image_allocation, depth_image_view) = vk_create_depth_resources(
+            &self.device,
+            &self.allocator,
+            &self.swapchain_surface_extent,
+            &self.depth_format,
+            self.msaa_samples,
+        );
+        self.depth_image = depth_image;
+        self.depth_image_allocation = depth_image_allocation;
+        self.depth_image_view = depth_image_view;
+
+        vk_prepare_image_layouts(
+            &self.device,
+            &self.queue,
+            &self.primary_command_pool,
+            &color_image,
+            &depth_image,
+        );
+    }
+
+    fn clean_up_swap_chain(&mut self) {
+        unsafe {
+            self.device.destroy_image_view(self.depth_image_view, None);
+            self.allocator
+                .destroy_image(self.depth_image, self.depth_image_allocation);
+
+            self.device.destroy_image_view(self.color_image_view, None);
+            self.allocator
+                .destroy_image(self.color_image, self.color_image_allocation);
+
+            for &swapchain_image_view in &self.swapchain_image_views {
+                self.device.destroy_image_view(swapchain_image_view, None);
+            }
+            self.swapchain_images.clear();
+        }
+    }
+
+    pub fn device_wait_idle(&self) {
+        let _ = unsafe { self.device.device_wait_idle() };
+    }
+
+    pub fn destroy(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_pipeline(self.graphic_pipeline, None);
+            self.device.destroy_pipeline_layout(self.pipeline_layout, None);
+            self.device.destroy_shader_module(self.shader_module, None);
+            self.device.destroy_descriptor_pool(self.descriptor_pool, None);
+            self.device
+                .destroy_descriptor_set_layout(self.camera_descriptor_set_layout, None);
+            self.device
+                .destroy_descriptor_set_layout(self.mesh_descriptor_set_layout, None);
+
+            for &semaphore in &self.present_complete_semaphores {
+                self.device.destroy_semaphore(semaphore, None);
+            }
+            for &semaphore in &self.render_finished_semaphores {
+                self.device.destroy_semaphore(semaphore, None);
+            }
+            self.device.destroy_semaphore(self.timeline_semaphore, None);
+
+            self.clean_up_swap_chain();
+
+            for secondary_command_pool in &self.secondary_command_pools[..self.secondary_command_buffer_count] {
+                self.device.destroy_command_pool(*secondary_command_pool, None);
+            }
+            self.device.destroy_command_pool(self.primary_command_pool, None);
+
+            self.device.destroy_swapchain_khr(self.swapchain, None);
+
+            ManuallyDrop::drop(&mut self.allocator);
+
+            self.device.destroy_device(None);
+            self.instance.destroy_surface_khr(self.surface, None);
+
+            #[cfg(debug_assertions)]
+            self.instance
+                .destroy_debug_utils_messenger_ext(self.debug_call_back, None);
+
+            self.instance.destroy_instance(None);
+        }
+    }
+}

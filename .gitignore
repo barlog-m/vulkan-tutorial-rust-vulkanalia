@@ -1,0 +1,17 @@
+# macOS
+.DS_Store
+
+# IDEA
+.idea/
+out/
+classes/
+*.iml
+
+# VS Code
+.vscode/
+
+# Cargo
+target/
+
+# Wasm
+pkg/

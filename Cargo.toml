@@ -1,0 +1,36 @@
+[package]
+name = "vulkan-tutorial-rust-vulkanalia"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+log = "0.4"
+env_logger = "0.11"
+
+glam = "0.34"
+
+sdl3-sys = { version = "0.7", default-features = false, features = ["no-default-subsystems", "sdl-video"] }
+
+vulkanalia = { version = "0.35", features = ["libloading", "provisional"] }
+vulkanalia-vma = { version = "0.9" }
+
+ktx2 = "0.5.0"
+
+gltf = { version = "1.4", features = ["extras", "names"] }
+
+rayon = "1"
+num_cpus = "1"
+
+#ctt = "0.6.0"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
+opt-level = 3
+panic = 'abort'
