@@ -6,7 +6,7 @@ It uses [Vulkanalia](https://github.com/KyleMayes/vulkanalia)
 
 To make this example work you have to compile that lonely shader by executing `compile.sh` or `compile.ps1` inside `shaders` folder.
 
-You also need to have the [Vulkan SDK](https://www.vulkan.org) and [Rust](https://rust-lang.org) installed.
+You also need [Vulkan SDK](https://www.vulkan.org) and [Rust](https://rust-lang.org) installed.
 
 Coordinates
 
