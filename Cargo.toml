@@ -23,8 +23,6 @@ gltf = { version = "1.4", features = ["extras", "names"] }
 rayon = "1"
 num_cpus = "1"
 
-#ctt = "0.6.0"
-
 [profile.dev.package."*"]
 opt-level = 3
 
